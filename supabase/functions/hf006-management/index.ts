@@ -87,7 +87,7 @@ function authorized(req: Request, scope: string) {
   return expected.length > 0 && secureEqual(pin, expected);
 }
 
-type Interval = { start: number; end: number; motor?: number };
+type Interval = { start: number; end: number; motor?: number; tailOf?: number };
 type StopOverride = {
   segment_key: string;
   adjusted_start_at: string | null;
@@ -176,20 +176,90 @@ function gapSegments(start: number, end: number, runs: Interval[]) {
   return out.filter(x => x.end > x.start);
 }
 
+// Fim da producao do dia (ultima ligada que conta).
+// Uma parada grande no fim do expediente encerra o dia de producao; o que roda depois dela
+// (limpeza, teste) fica fora da jornada. Se a producao continua depois da parada, o dia se estende.
+//  - regra antiga: parada >= 1 h comecando depois das 16h, com no maximo 10 min de producao depois;
+//  - parada que ocupa a faixa 17:30-18:30 (>= 45 min dentro dela, comecando depois das 16h):
+//    aceita ate 30 min de producao depois.
+const BAND_START_MIN = 17 * 60 + 30;
+const BAND_END_MIN = 18 * 60 + 30;
 function choosePastEnd(runs: Interval[]) {
   if (!runs.length) return null;
   let end = runs[runs.length - 1].end;
   for (let i = 0; i < runs.length - 1; i++) {
     const gap = runs[i + 1].start - runs[i].end;
-    if (gap < 60 * 60 * 1000) continue;
-    if (localMinutes(runs[i].end) < 16 * 60) continue;
+    if (gap < 45 * 60 * 1000) continue;
+    const g0 = localMinutes(runs[i].end);
+    if (g0 < 16 * 60) continue;
+    const g1 = g0 + gap / 60000;
     const laterSeconds = seconds(runs.slice(i + 1));
-    if (laterSeconds <= 10 * 60) {
+    const oldRule = gap >= 60 * 60 * 1000 && laterSeconds <= 10 * 60;
+    const overlap = Math.min(g1, BAND_END_MIN) - Math.max(g0, BAND_START_MIN);
+    const bandRule = overlap >= 45 && laterSeconds <= 30 * 60;
+    if (oldRule || bandRule) {
       end = runs[i].end;
       break;
     }
   }
   return end;
+}
+
+// Jornada minima: o dia conta pelo menos ate as 18h, mesmo que a usina tenha parado antes.
+const MIN_JOURNEY_END_MIN = 18 * 60;
+const LUNCH_MS = 60 * 60 * 1000;
+
+// Janela do dia (inicio, fim, paradas e refeicao) a partir das ligadas da usina.
+//  - inicio: primeira ligada; fim: o maior entre o fim da producao e as 18h;
+//  - dia de hoje: conta ate agora enquanto for antes das 18h ou a usina estiver rodando; depois disso fecha como os demais;
+//  - horarios corrigidos manualmente (overrideStart/overrideEnd) valem como foram informados;
+//  - sem refeicao detectada, 1 h de almoco e descontada da parada que vai da ultima ligada ate o fim do dia
+//    (a partir das 12h, ou do momento em que a usina parou, se foi depois do meio-dia e antes das 13h).
+function planDay(o: {
+  plantRuns: Interval[]; dayStart: number; dayEnd: number; now: number; isToday: boolean;
+  overrideStart?: number | null; overrideEnd?: number | null;
+}) {
+  const runs = o.plantRuns;
+  const minEnd = o.dayStart + MIN_JOURNEY_END_MIN * 60000;
+  const firstStart = runs[0].start;
+  const lastEnd = runs[runs.length - 1].end;
+  const prodEnd = choosePastEnd(runs)!;
+  let autoEnd: number;
+  if (o.isToday && o.now > firstStart) {
+    const live = lastEnd >= o.now - 120000;
+    autoEnd = (live || o.now < minEnd) ? Math.min(o.now, o.dayEnd) : Math.min(Math.max(prodEnd, minEnd), o.dayEnd);
+  } else {
+    autoEnd = Math.min(Math.max(prodEnd, minEnd), o.dayEnd);
+  }
+  const start = o.overrideStart ?? firstStart;
+  let end = o.overrideEnd ?? autoEnd;
+  if (!(end > start)) end = lastEnd;
+
+  const clippedRuns = mergeIntervals(clipIntervals(runs, start, end), 60);
+  let gaps = gapSegments(start, end, clippedRuns);
+  const mealIdx = autoMealIndex(gaps, clippedRuns);
+  let mealGap: Interval | null = mealIdx >= 0 ? gaps[mealIdx] : null;
+  let syntheticMeal = false;
+
+  if (!mealGap && gaps.length) {
+    const tail = gaps[gaps.length - 1];
+    const lastRunEnd = clippedRuns.length ? clippedRuns[clippedRuns.length - 1].end : start;
+    if (tail.end === end && tail.start >= lastRunEnd) {
+      const noon = o.dayStart + 12 * 3600000;
+      const ls = Math.max(tail.start, noon);
+      if (ls < o.dayStart + 13 * 3600000 && ls + LUNCH_MS <= tail.end) {
+        // As partes depois do almoco herdam a classificacao da parada original (tailOf = inicio dessa parada).
+        const pieces: Interval[] = [];
+        if (ls > tail.start) pieces.push({ start: tail.start, end: ls });
+        mealGap = { start: ls, end: ls + LUNCH_MS };
+        pieces.push(mealGap);
+        if (ls + LUNCH_MS < tail.end) pieces.push({ start: ls + LUNCH_MS, end: tail.end, tailOf: tail.start });
+        gaps = [...gaps.slice(0, -1), ...pieces];
+        syntheticMeal = true;
+      }
+    }
+  }
+  return { start, end, autoEnd, prodEnd, clippedRuns, gaps, mealGap, syntheticMeal };
 }
 
 function autoMealIndex(gaps: Interval[], runs: Interval[]) {
@@ -461,17 +531,13 @@ async function overview(startDate: string, endDate: string, compact = false, gra
       continue;
     }
 
-    let start = plantRuns[0].start;
-    let end = date === today && now > start ? Math.min(now, de) : choosePastEnd(plantRuns)!;
-
     const dov: any = dayOverrideMap.get(date);
-    if (dov?.start_at) start = Date.parse(dov.start_at);
-    if (dov?.end_at) end = Date.parse(dov.end_at);
-    if (!(end > start)) end = plantRuns[plantRuns.length - 1].end;
-
-    const clippedRuns = mergeIntervals(clipIntervals(plantRuns, start, end), 60);
-    const gaps = gapSegments(start, end, clippedRuns);
-    const mealIdx = autoMealIndex(gaps, clippedRuns);
+    const plan = planDay({
+      plantRuns, dayStart: ds, dayEnd: de, now, isToday: date === today,
+      overrideStart: dov?.start_at ? Date.parse(dov.start_at) : null,
+      overrideEnd: dov?.end_at ? Date.parse(dov.end_at) : null
+    });
+    const { start, end, clippedRuns, gaps, mealGap } = plan;
 
     const timeline: any[] = [];
     for (const r of clippedRuns) {
@@ -490,8 +556,11 @@ async function overview(startDate: string, endDate: string, compact = false, gra
     for (let i = 0; i < gaps.length; i++) {
       const g = gaps[i];
       const key = segmentKey(date, g.start, g.end);
-      const ov = stopOverrideMap.get(key);
-      const reasonCode = ov?.reason_code ?? (i === mealIdx ? "MEAL" : "UNCLASSIFIED");
+      const own = stopOverrideMap.get(key);
+      // Trecho depois do almoco descontado: usa o motivo/observacao da parada original, sem os horarios ajustados.
+      const inherited = !own && g.tailOf !== undefined ? stopOverrideMap.get(segmentKey(date, g.tailOf, g.end)) : undefined;
+      const ov = own ?? (inherited ? { ...inherited, adjusted_start_at: null, adjusted_end_at: null } : undefined);
+      const reasonCode = ov?.reason_code ?? (g === mealGap ? "MEAL" : "UNCLASSIFIED");
       const reason: any = reasonMap.get(reasonCode) ?? reasonMap.get("UNCLASSIFIED");
       const adjStart = ov?.adjusted_start_at ? Date.parse(ov.adjusted_start_at) : g.start;
       const adjEnd = ov?.adjusted_end_at ? Date.parse(ov.adjusted_end_at) : g.end;
@@ -508,7 +577,7 @@ async function overview(startDate: string, endDate: string, compact = false, gra
         category: segCategory(reason),
         affects_availability: reason?.affects_availability !== false,
         is_meal: reason?.is_meal === true,
-        source: ov ? "MANUAL" : (i === mealIdx ? "AUTO_MEAL" : "AUTO"),
+        source: ov ? "MANUAL" : (g === mealGap ? "AUTO_MEAL" : "AUTO"),
         note: ov?.note ?? null,
         color_hex: reason?.color_hex ?? "#f6bd41"
       });
@@ -556,7 +625,7 @@ async function overview(startDate: string, endDate: string, compact = false, gra
       detected_start_at: new Date(start).toISOString(),
       detected_end_at: new Date(end).toISOString(),
       auto_start_at: new Date(plantRuns[0].start).toISOString(),
-      auto_end_at: new Date((date===today&&now>plantRuns[0].start)?Math.min(now,de):choosePastEnd(plantRuns)!).toISOString(),
+      auto_end_at: new Date(plan.autoEnd).toISOString(),
       day_override: dov ?? null,
       scheduled_seconds: scheduledSeconds,
       running_seconds: runningSeconds,
