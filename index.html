@@ -1250,14 +1250,6 @@
         ?(monthMode?"Cada barra é a média das taxas diárias do mês (m³ por hora com a usina produzindo). ":"m³ por hora com a usina produzindo, calculado dia a dia. ")+"A linha é a média dos dias do período; dias sem produção lançada ficam de fora."
         :"m³ lançados em cada "+unit+". A linha é a média das barras com produção.";
 
-      if(prodView==="lines"){
-        $("prodChartTitle").textContent="Produção por linha, "+unit+" a "+unit;
-        $("prodChartSub").textContent="Volume de cada "+unit+" dividido entre o Misturador A e o B. Dia com um só misturador rodando: a produção é toda dele (exato). Dia com os dois: dividido pelas horas de cada um (aproximado).";
-        renderProdNotes(daily);
-        renderLinesView(data,daily,monthMode,host);
-        return;
-      }
-      $("prodLines").innerHTML="";
       const capByMonth=new Map();
       daily.forEach(function(d){
         if(d.m3_per_running_hour==null || !(d.capacity_m3h>0)) return;
@@ -1321,78 +1313,6 @@
         ref:{value:avg},
         legend:[{color:"var(--series-1)",label:"Na média ou acima"},{color:"var(--bar-neutral)",label:"Abaixo da média"},{line:true,label:"Média do período: "+fmtV(avg)+(rate?" m³/h":" m³")}].concat(capVals.length?[{mark:true,label:"Capacidade em serviço (manual)"}]:[])
       });
-    }
-
-    // Produção por linha: dia com um só misturador rodando = todo dele (exato); com os dois = pelas horas de cada um (aproximado).
-    function renderLinesView(data,daily,monthMode,host){
-      const pl=data.production_lines||{lines:[],months:[],unattributed_m3:0};
-      const lines=pl.lines||[];
-      const colorOf=function(id){ return lines.findIndex(function(l){return l.motor_id===id;})===0?"var(--series-1)":"var(--series-2)"; };
-      const nameOf=function(id){ const l=lines.find(function(x){return x.motor_id===id;}); return l?l.name:("Canal "+id); };
-      let items;
-      if(monthMode){
-        items=(pl.months||[]).map(function(m){
-          const total=m.volumes.reduce(function(s,v){return s+v.volume_m3;},0);
-          return {x:fmtMonth(m.month),title:fmtMonth(m.month),total:total,
-            parts:m.volumes.map(function(v){return {id:v.motor_id,volume:v.volume_m3,share:total>0?v.volume_m3/total*100:null};}),exact:null};
-        });
-      }else{
-        items=daily.map(function(d){
-          const total=d.lines.reduce(function(s,l){return s+(l.volume_m3||0);},0);
-          return {x:daily.length>12?d.date.slice(8,10):fmtDay(d.date),title:weekdayShort(d.date)+" "+fmtDayFull(d.date),total:total,date:d.date,
-            parts:d.lines.map(function(l){return {id:l.motor_id,volume:l.volume_m3||0,share:l.share_percent,run:l.running_seconds};}),
-            exact:d.lines.length&&d.lines[0].exact};
-        });
-      }
-      const withVol=items.filter(function(it){return it.total>0;});
-      if(!withVol.length){
-        host.innerHTML='<div class="empty-note">Sem produção atribuída a misturadores no período: é preciso ter produção lançada e horas de misturador no mesmo dia.</div>';
-        host._tips=[];
-        $("prodLines").innerHTML="";
-        return;
-      }
-      const sc=niceScale(Math.max.apply(null,withVol.map(function(it){return it.total;})));
-      const vals=items.map(function(it){return it.total>0?it.total:null;});
-      const show=pickLabels(vals,10);
-      columnChart(host,{
-        max:sc.max,ticks:sc.ticks,fmtTick:function(v){return fmtNum(v,0);},plotH:240,
-        cols:items.map(function(it,i){
-          const has=it.total>0;
-          const rows=!has?[{label:"Produção",value:"sem produção atribuída"}]:it.parts.map(function(p){
-            const extra=(p.run!==undefined?" · "+fmtShort(p.run):"");
-            return {color:colorOf(p.id),label:nameOf(p.id),value:fmtNum(p.volume,1)+" m³ · "+(p.share==null?"0%":fmtPct0(p.share))+extra};
-          });
-          if(has && it.exact!==null) rows.push({label:"Divisão",value:it.exact?"exata (só um misturador rodou)":"aproximada (pelas horas de cada)"});
-          if(has) rows.push({label:"Total",value:fmtM3(it.total)});
-          return {value:has?it.total:null,color:"var(--series-1)",x:it.x,label:show.has(i)?fmtNum(it.total,0):null,
-            stack:has?it.parts.map(function(p){return {value:p.volume,color:colorOf(p.id)};}):null,
-            aria:it.title+": "+(has?fmtM3(it.total)+" — "+it.parts.map(function(p){return nameOf(p.id)+" "+fmtNum(p.volume,1)+" m³";}).join(", "):"sem produção atribuída"),
-            tip:{title:it.title,rows:rows}};
-        }),
-        legend:lines.map(function(l){return {color:colorOf(l.motor_id),label:l.name};}).concat([{text:"Volume em m³"}])
-      });
-
-      const cards=lines.map(function(l){
-        const use=(l.avg_m3_per_running_hour!=null && l.capacity_m3h>0)?l.avg_m3_per_running_hour/l.capacity_m3h*100:null;
-        return '<article class="card kpi line-card"><span><i class="line-key" style="background-color:'+colorOf(l.motor_id)+'"></i>'+esc(l.name)+'</span>'+
-          '<strong>'+esc(fmtM3(l.total_m3))+'</strong>'+
-          '<small>'+esc(fmtPct(l.share_percent))+' da produção atribuída · '+esc(fmtShort(l.running_seconds))+' rodando</small>'+
-          '<small>Ritmo médio '+(l.avg_m3_per_running_hour==null?"N/D":esc(fmtRate(l.avg_m3_per_running_hour))+" m³/h")+' · manual: '+esc(fmtNum(l.capacity_m3h,0))+' m³/h'+(use==null?'':' ('+esc(fmtNum(use,0))+'%)')+'</small>'+
-          '<small>Divisão exata em '+plural(l.exact_days,"dia","dias")+' · aproximada em '+plural(l.approx_days,"dia","dias")+'</small></article>';
-      }).join("");
-      const un=pl.unattributed_m3>0
-        ?'<div class="notice" style="margin-top:12px"><span class="ico">ℹ</span><div><b>'+esc(fmtM3(pl.unattributed_m3))+' sem linha definida.</b> São dias com produção lançada, mas sem horas de misturador detectadas.</div></div>':"";
-      $("prodLines").innerHTML='<section class="kpi-grid">'+cards+'</section>'+un;
-
-      if(!monthMode){
-        const rowsT=items.filter(function(it){return it.total>0;}).map(function(it){
-          return [fmtDayFull(it.date),fmtNum(it.total,1)].concat(it.parts.map(function(p){return fmtNum(p.volume,1)+" ("+(p.share==null?"0":fmtNum(p.share,0))+"%)";})).concat([it.exact?"exata":"aproximada"]);
-        });
-        $("prodDaily").innerHTML=tableTwin("tbl-lines","Ver por linha como tabela",["Data","Produção (m³)"].concat(lines.map(function(l){return l.name+" (m³)";})).concat(["Divisão"]),rowsT,1);
-      }else{
-        $("prodDaily").innerHTML=tableTwin("tbl-lines","Ver por linha como tabela",["Mês"].concat(lines.map(function(l){return l.name+" (m³)";})),
-          (pl.months||[]).map(function(m){return [fmtMonth(m.month)].concat(m.volumes.map(function(v){return fmtNum(v.volume_m3,1);}));}),1);
-      }
     }
 
     function renderProdNotes(daily){
@@ -2349,9 +2269,6 @@
     .outage-form-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:12px;margin-top:12px}
     .outage-table{margin-top:16px}
     .outage-table table{min-width:640px}
-    .line-card .line-key{display:inline-block;width:10px;height:10px;border-radius:3px;margin-right:7px}
-    #prodLines{margin-top:14px}
-    #prodLines .kpi-grid{grid-template-columns:repeat(auto-fit,minmax(260px,1fr))}
     .print-card{margin-top:14px}
     .print-row{display:flex;justify-content:space-between;gap:16px;align-items:flex-end;flex-wrap:wrap}
     .print-row .filters{display:flex;gap:10px;align-items:flex-end;flex-wrap:wrap}
@@ -2625,11 +2542,9 @@
         <div class="seg-ctl" role="group" aria-label="O que mostrar no gráfico">
           <button class="seg-btn active" type="button" data-view="rate">m³ por hora</button>
           <button class="seg-btn" type="button" data-view="volume">Volume (m³)</button>
-          <button class="seg-btn" type="button" data-view="lines" title="Volume dividido entre o Misturador A e o B">Por linha</button>
         </div>
       </div>
       <div id="prodChart" class="viz-host"></div>
-      <div id="prodLines"></div>
       <div id="prodMissing"></div>
       <div id="prodDaily"></div>
     </article>

@@ -769,28 +769,11 @@ async function overview(startDate: string, endDate: string, compact = false, gra
     const d = String(p.operation_date);
     volumeByDate.set(d, (volumeByDate.get(d) ?? 0) + num(p.volume_m3));
   }
-  // Producao por linha (misturador): o volume e lancado por dia. Se so um misturador rodou, e todo dele (exato);
-  // se os dois rodaram, divide pelas horas de cada um (aproximado).
+  // Horas de cada misturador no dia (horimetro). A producao e lancada por dia e nao e dividida entre os misturadores.
   const lineIds = Array.from(mixerCfg.keys());
-  const linesFor = (d: any, vol: number | null) => {
+  const linesFor = (d: any) => {
     const run = d.mixer_running_seconds ?? {};
-    const active = lineIds.filter(id => num(run[id]) > 0);
-    const totalRun = active.reduce((s, id) => s + num(run[id]), 0);
-    const exact = active.length === 1;
-    return lineIds.map(id => {
-      const r = num(run[id]);
-      const has = vol !== null && vol > 0 && totalRun > 0;
-      const v = has ? vol! * (r / totalRun) : null;
-      return {
-        motor_id: id,
-        name: mixerCfg.get(id)!.name,
-        running_seconds: r,
-        share_percent: has ? r / totalRun * 100 : null,
-        volume_m3: v,
-        m3_per_running_hour: v !== null && v > 0 && r > 0 ? v / (r / 3600) : null,
-        exact
-      };
-    });
+    return lineIds.map(id => ({ motor_id: id, name: mixerCfg.get(id)!.name, running_seconds: num(run[id]) }));
   };
   const productionDaily = days.filter((d:any) => !d.before_official_start).map((d:any) => {
     const vol = volumeByDate.has(d.date) ? volumeByDate.get(d.date)! : null;
@@ -806,7 +789,7 @@ async function overview(startDate: string, endDate: string, compact = false, gra
       m3_per_running_hour: vol !== null && vol > 0 && runH > 0 ? vol / runH : null,
       m3_per_journey_hour: vol !== null && vol > 0 && jorH > 0 ? vol / jorH : null,
       capacity_m3h: capacityOf(d.date).available_m3h,
-      lines: linesFor(d, vol)
+      lines: linesFor(d)
     };
   });
   const rated = productionDaily.filter((x:any) => x.m3_per_running_hour !== null);
@@ -844,45 +827,6 @@ async function overview(startDate: string, endDate: string, compact = false, gra
     b.m3_per_running_hour = mean(rates, "m3_per_running_hour");
     b.rated_days = rates.length;
   }
-
-  // Resumo por linha no periodo.
-  const lineMonths = new Map<string, Record<number, number>>();
-  const lineTotals = lineIds.map(id => ({
-    motor_id: id, name: mixerCfg.get(id)!.name, capacity_m3h: mixerCfg.get(id)!.capacity,
-    total_m3: 0, running_seconds: 0, exact_days: 0, approx_days: 0, rates: [] as number[]
-  }));
-  let unattributed = 0;
-  for (const x of productionDaily) {
-    const vol = x.volume_m3 ?? 0;
-    const got = x.lines.reduce((s: number, l: any) => s + (l.volume_m3 ?? 0), 0);
-    if (vol > 0 && got <= 0) unattributed += vol;
-    for (const l of x.lines) {
-      const t = lineTotals.find(y => y.motor_id === l.motor_id)!;
-      t.running_seconds += l.running_seconds;
-      if (l.volume_m3 !== null && l.volume_m3 > 0) {
-        t.total_m3 += l.volume_m3;
-        if (l.exact) t.exact_days += 1; else t.approx_days += 1;
-        if (l.m3_per_running_hour !== null) t.rates.push(l.m3_per_running_hour);
-        const mk = x.date.slice(0, 7);
-        const row = lineMonths.get(mk) ?? {};
-        row[l.motor_id] = (row[l.motor_id] ?? 0) + l.volume_m3;
-        lineMonths.set(mk, row);
-      }
-    }
-  }
-  const attributedTotal = lineTotals.reduce((s, t) => s + t.total_m3, 0);
-  const productionLines = {
-    lines: lineTotals.map(t => ({
-      motor_id: t.motor_id, name: t.name, capacity_m3h: t.capacity_m3h,
-      total_m3: t.total_m3, running_seconds: t.running_seconds,
-      share_percent: attributedTotal > 0 ? t.total_m3 / attributedTotal * 100 : null,
-      avg_m3_per_running_hour: t.rates.length ? t.rates.reduce((s, v) => s + v, 0) / t.rates.length : null,
-      exact_days: t.exact_days, approx_days: t.approx_days
-    })),
-    unattributed_m3: unattributed,
-    months: Array.from(lineMonths.entries()).sort((a, b) => a[0].localeCompare(b[0]))
-      .map(([month, v]) => ({ month, volumes: lineIds.map(id => ({ motor_id: id, volume_m3: v[id] ?? 0 })) }))
-  };
 
   // Capacidade do periodo e situacao de cada misturador.
   const capacity = {
@@ -947,7 +891,6 @@ async function overview(startDate: string, endDate: string, compact = false, gra
     },
     production_daily: productionDaily,
     production_hourly: productionHourly,
-    production_lines: productionLines,
     capacity
   };
 }
